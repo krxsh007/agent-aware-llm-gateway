@@ -49,18 +49,20 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: uv pip install --system -e ".[dev]"
+        run: |
+          uv venv .venv
+          uv pip install --python .venv/bin/python -e ".[dev]"
 
       - name: Lint and type-check
         run: |
-          ruff check app mock_upstream alembic tests loadtests
-          mypy app mock_upstream
+          .venv/bin/ruff check app mock_upstream alembic tests loadtests
+          .venv/bin/mypy app mock_upstream
 
       - name: Run Alembic migrations
-        run: alembic upgrade head
+        run: .venv/bin/alembic upgrade head
 
       - name: Run test suite
-        run: pytest tests/unit tests/integration tests/stress -v
+        run: .venv/bin/pytest tests/unit tests/integration tests/stress -v
 
       - name: Verify Docker image build
         run: docker build -f docker/Dockerfile -t agent-aware-llm-gateway:ci .
