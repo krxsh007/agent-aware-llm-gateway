@@ -7,14 +7,17 @@ import json
 import socket
 import threading
 import time
+import uuid
 from collections.abc import AsyncIterator
 
 import httpx
 import pytest
 import uvicorn
 
+from app.auth.dependency import require_api_key
 from app.config import Settings, UpstreamConfig
 from app.main import create_app
+from app.schemas.internal import AuthenticatedKey
 from mock_upstream.server import app as mock_app
 from mock_upstream.server import state as mock_state
 
@@ -70,6 +73,14 @@ async def live_gateway() -> AsyncIterator[tuple[str, str]]:
         ]
     )
     gw_app = create_app(gw_settings)
+    gw_app.dependency_overrides[require_api_key] = lambda: AuthenticatedKey(
+        id=uuid.UUID("00000000-0000-0000-0000-000000000001"),
+        name="test-key",
+        key_prefix="gw_live_test",
+        rate_limit_tpm=1_000_000,
+        rate_limit_rpm=10_000,
+        burst_tokens=1_000_000,
+    )
     gw_srv = _LiveServer(gw_app, gw_port)
     await gw_srv.start()
 

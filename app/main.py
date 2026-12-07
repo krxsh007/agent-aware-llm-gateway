@@ -6,8 +6,13 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.admin import router as admin_router
 from app.api.v1_proxy import router as v1_proxy_router
+from app.auth.dependency import APIKeyCache
 from app.config import Settings, get_settings
+from app.db.batch_writer import AsyncBatchWriter
+from app.db.repositories import APIKeyRepository
+from app.db.session import DatabaseManager
 from app.proxy.http_client import UpstreamHTTPPool
 from app.proxy.service import ProxyService
 
@@ -16,15 +21,38 @@ from app.proxy.service import ProxyService
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage startup and shutdown lifecycle for gateway resources."""
     settings: Settings = app.state.settings
+
+    db = DatabaseManager(settings)
+    api_key_repo = APIKeyRepository(db.session_factory)
+    api_key_cache = APIKeyCache(ttl_sec=settings.auth_cache_ttl_sec)
+    batch_writer = AsyncBatchWriter(
+        db.session_factory,
+        batch_size=settings.log_batch_size,
+        flush_interval_sec=settings.log_flush_interval_sec,
+        maxsize=settings.log_queue_maxsize,
+    )
+    batch_writer.start()
+
     http_pool = UpstreamHTTPPool(settings)
     http_pool.start()
+
+    app.state.db = db
+    app.state.api_key_repo = api_key_repo
+    app.state.api_key_cache = api_key_cache
+    app.state.batch_writer = batch_writer
     app.state.http_pool = http_pool
-    app.state.proxy_service = ProxyService(settings=settings, http_pool=http_pool)
+    app.state.proxy_service = ProxyService(
+        settings=settings,
+        http_pool=http_pool,
+        batch_writer=batch_writer,
+    )
 
     try:
         yield
     finally:
+        await batch_writer.stop()
         await http_pool.aclose()
+        await db.dispose()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -46,6 +74,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     app.include_router(v1_proxy_router)
+    app.include_router(admin_router)
 
     return app
 
