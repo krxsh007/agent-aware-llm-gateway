@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -16,8 +16,10 @@ from app.schemas.admin import (
     APIKeyCreateResponse,
     APIKeySummary,
     CacheReportsResponse,
+    SessionSummaryItem,
     SessionTrajectoryResponse,
     UsageSummaryResponse,
+    UsageTimeseriesResponse,
 )
 from app.schemas.openai import openai_error_payload
 
@@ -123,6 +125,24 @@ async def get_usage_summary(
     return await repo.get_usage_summary(key_id=key_id, from_dt=from_dt, to_dt=to_dt)
 
 
+@router.get("/usage/timeseries", response_model=UsageTimeseriesResponse)
+async def get_usage_timeseries(
+    request: Request,
+    bucket: Literal["minute", "hour", "day"] = "hour",
+    key_id: UUID | None = None,
+    from_dt: Annotated[datetime | None, Query(alias="from")] = None,
+    to_dt: Annotated[datetime | None, Query(alias="to")] = None,
+) -> UsageTimeseriesResponse:
+    """Return time-bucketed request volume, cache hit ratio, and TTFT percentiles."""
+    repo = _get_telemetry_repo(request)
+    return await repo.get_usage_timeseries(
+        bucket=bucket,
+        key_id=key_id,
+        from_dt=from_dt,
+        to_dt=to_dt,
+    )
+
+
 @router.get("/cache-reports", response_model=CacheReportsResponse)
 async def get_cache_reports(
     request: Request,
@@ -139,6 +159,17 @@ async def get_cache_reports(
         from_dt=from_dt,
         to_dt=to_dt,
     )
+
+
+@router.get("/cache-reports/sessions", response_model=list[SessionSummaryItem])
+async def list_cache_sessions(
+    request: Request,
+    key_id: UUID | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[SessionSummaryItem]:
+    """List recent multi-turn sessions with cache diagnostic summaries."""
+    repo = _get_telemetry_repo(request)
+    return await repo.list_cache_sessions(key_id=key_id, limit=limit)
 
 
 @router.get("/cache-reports/sessions/{session_id}", response_model=SessionTrajectoryResponse)

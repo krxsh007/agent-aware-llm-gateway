@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import case, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import ModelPricing
@@ -17,9 +17,12 @@ from app.schemas.admin import (
     OptimizationComparison,
     OptimizationModeStats,
     PatternReportItem,
+    SessionSummaryItem,
     SessionTrajectoryResponse,
     SessionTurnItem,
     UsageSummaryResponse,
+    UsageTimeseriesPoint,
+    UsageTimeseriesResponse,
 )
 
 
@@ -209,7 +212,9 @@ class TelemetryRepository:
             SELECT
                 elem->>'rule_id' AS rule_id,
                 COUNT(*) AS occurrences,
-                COALESCE(SUM(cd.wasted_prefill_tokens), 0) AS wasted_tokens
+                COALESCE(SUM(cd.wasted_prefill_tokens), 0) AS wasted_tokens,
+                MAX(elem->>'severity') AS severity,
+                MAX(elem->>'suggestion') AS suggestion
             FROM cache_diagnostics cd
             JOIN request_logs rl ON rl.id = cd.request_log_id
             CROSS JOIN LATERAL jsonb_array_elements(cd.detected_patterns) AS elem
@@ -257,6 +262,8 @@ class TelemetryRepository:
                 rule_id=str(r[0]),
                 occurrences=int(r[1]),
                 total_wasted_prefill_tokens=int(r[2]),
+                severity=str(r[3]) if r[3] is not None else None,
+                suggestion=str(r[4]) if r[4] is not None else None,
             )
             for r in pattern_rows
         ]
@@ -312,3 +319,106 @@ class TelemetryRepository:
             for rl, cd in rows
         ]
         return SessionTrajectoryResponse(session_id=session_id, turns=turns)
+
+    async def get_usage_timeseries(
+        self,
+        *,
+        bucket: Literal["minute", "hour", "day"] = "hour",
+        key_id: UUID | None = None,
+        from_dt: datetime | None = None,
+        to_dt: datetime | None = None,
+    ) -> UsageTimeseriesResponse:
+        bucket_col = func.date_trunc(bucket, RequestLog.created_at)
+        stmt = (
+            select(
+                bucket_col.label("bucket_start"),
+                func.count(RequestLog.id),
+                func.coalesce(func.sum(RequestLog.prompt_tokens), 0),
+                func.coalesce(func.sum(RequestLog.completion_tokens), 0),
+                func.coalesce(func.sum(RequestLog.estimated_cached_tokens), 0),
+                func.coalesce(func.sum(RequestLog.engine_cached_tokens), 0),
+                func.avg(RequestLog.ttft_ms),
+                func.percentile_cont(0.95).within_group(RequestLog.ttft_ms),
+                func.coalesce(func.sum(RequestLog.estimated_cost_usd), 0),
+            )
+            .group_by(bucket_col)
+            .order_by(bucket_col.asc())
+        )
+        if key_id is not None:
+            stmt = stmt.where(RequestLog.api_key_id == key_id)
+        if from_dt is not None:
+            stmt = stmt.where(RequestLog.created_at >= from_dt)
+        if to_dt is not None:
+            stmt = stmt.where(RequestLog.created_at <= to_dt)
+
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+
+        points: list[UsageTimeseriesPoint] = []
+        for row in rows:
+            p_tok = int(row[2] or 0)
+            est = int(row[4] or 0)
+            eng = int(row[5] or 0)
+            eff_cached = eng if eng > 0 else est
+            points.append(
+                UsageTimeseriesPoint(
+                    bucket_start=row[0],
+                    total_requests=int(row[1] or 0),
+                    prompt_tokens=p_tok,
+                    completion_tokens=int(row[3] or 0),
+                    estimated_cached_tokens=est,
+                    engine_cached_tokens=eng,
+                    cache_hit_ratio=round((eff_cached / p_tok) if p_tok > 0 else 0.0, 4),
+                    avg_ttft_ms=round(float(row[6]), 2) if row[6] is not None else None,
+                    p95_ttft_ms=round(float(row[7]), 2) if row[7] is not None else None,
+                    estimated_cost_usd=Decimal(str(row[8] or 0)),
+                )
+            )
+        return UsageTimeseriesResponse(bucket=bucket, points=points)
+
+    async def list_cache_sessions(
+        self,
+        *,
+        key_id: UUID | None = None,
+        limit: int = 50,
+    ) -> list[SessionSummaryItem]:
+        stmt = (
+            select(
+                RequestLog.session_id,
+                func.count(CacheDiagnostic.id),
+                func.max(RequestLog.prompt_tokens),
+                func.coalesce(func.sum(CacheDiagnostic.wasted_prefill_tokens), 0),
+                func.coalesce(func.sum(RequestLog.prompt_tokens), 0),
+                func.coalesce(func.sum(RequestLog.estimated_cached_tokens), 0),
+                func.max(case((RequestLog.cache_optimized.is_(True), 1), else_=0)),
+                func.max(case((RequestLog.cache_optimized.is_(False), 1), else_=0)),
+                func.max(RequestLog.created_at),
+            )
+            .join(CacheDiagnostic, CacheDiagnostic.request_log_id == RequestLog.id)
+            .where(RequestLog.session_id.is_not(None))
+            .group_by(RequestLog.session_id)
+            .order_by(func.max(RequestLog.created_at).desc())
+            .limit(limit)
+        )
+        if key_id is not None:
+            stmt = stmt.where(RequestLog.api_key_id == key_id)
+
+        async with self._session_factory() as session:
+            rows = (await session.execute(stmt)).all()
+
+        return [
+            SessionSummaryItem(
+                session_id=str(row[0]),
+                turn_count=int(row[1] or 0),
+                latest_prompt_tokens=int(row[2] or 0),
+                total_wasted_prefill_tokens=int(row[3] or 0),
+                estimated_cache_hit_ratio=round(
+                    (int(row[5] or 0) / int(row[4] or 0)) if int(row[4] or 0) > 0 else 0.0,
+                    4,
+                ),
+                has_optimized_turns=bool(row[6]),
+                has_raw_turns=bool(row[7]),
+                last_seen_at=row[8],
+            )
+            for row in rows
+        ]

@@ -62,12 +62,36 @@ class UsageSummaryResponse(BaseModel):
     ttft_p99_ms: float | None = None
 
 
+class UsageTimeseriesPoint(BaseModel):
+    """Single time-bucket point for usage and TTFT time-series charts."""
+
+    bucket_start: datetime
+    total_requests: int
+    prompt_tokens: int
+    completion_tokens: int
+    estimated_cached_tokens: int
+    engine_cached_tokens: int
+    cache_hit_ratio: float
+    avg_ttft_ms: float | None = None
+    p95_ttft_ms: float | None = None
+    estimated_cost_usd: Decimal
+
+
+class UsageTimeseriesResponse(BaseModel):
+    """Time-bucketed usage metrics for dashboard Recharts views."""
+
+    bucket: str
+    points: list[UsageTimeseriesPoint]
+
+
 class PatternReportItem(BaseModel):
     """Frequency and prefill cost breakdown for a detected cache-busting pattern."""
 
     rule_id: str
     occurrences: int
     total_wasted_prefill_tokens: int
+    severity: str | None = None
+    suggestion: str | None = None
 
 
 class OptimizationModeStats(BaseModel):
@@ -120,3 +144,16 @@ class SessionTrajectoryResponse(BaseModel):
 
     session_id: str
     turns: list[SessionTurnItem]
+
+
+class SessionSummaryItem(BaseModel):
+    """Summary metadata for a multi-turn session in cache diagnostics."""
+
+    session_id: str
+    turn_count: int
+    latest_prompt_tokens: int
+    total_wasted_prefill_tokens: int
+    estimated_cache_hit_ratio: float
+    has_optimized_turns: bool
+    has_raw_turns: bool
+    last_seen_at: datetime

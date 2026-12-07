@@ -40,7 +40,9 @@ class Settings(BaseSettings):
     gateway_env: Literal["dev", "prod"] = "dev"
     log_level: str = "INFO"
     admin_key: SecretStr = Field(default=SecretStr("gw_admin_dev_secret_change_me"))
-    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
+    cors_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
+    )
 
     # Database
     database_url: str = "postgresql+asyncpg://gateway:gateway@localhost:5432/llm_gateway"

@@ -14,3 +14,5 @@ build/
 htmlcov/
 .DS_Store
 HANDOFF.md
+dashboard/node_modules/
+dashboard/dist/
