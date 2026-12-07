@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.admin import router as admin_router
+from app.api.health import router as health_router
 from app.api.v1_proxy import router as v1_proxy_router
 from app.auth.dependency import APIKeyCache
 from app.config import Settings, get_settings
@@ -17,6 +18,9 @@ from app.proxy.http_client import UpstreamHTTPPool
 from app.proxy.service import ProxyService
 from app.ratelimit.limiter import TokenBucketLimiter
 from app.ratelimit.redis_client import RedisManager
+from app.reliability.circuit_breaker import CircuitBreakerRegistry
+from app.reliability.health_checker import HealthChecker
+from app.reliability.shutdown import ShutdownCoordinator
 
 
 @asynccontextmanager
@@ -44,6 +48,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     http_pool = UpstreamHTTPPool(settings)
     http_pool.start()
 
+    circuit_breakers = CircuitBreakerRegistry(
+        [u.id for u in settings.upstreams],
+        failure_threshold=settings.cb_failure_threshold,
+        error_rate_threshold=settings.cb_error_rate_threshold,
+        window_size=settings.cb_window_size,
+        open_timeout_sec=settings.cb_open_timeout_sec,
+    )
+    health_checker = HealthChecker(
+        settings.upstreams,
+        http_pool.client,
+        interval_sec=settings.health_check_interval_sec,
+    )
+    health_checker.start()
+
+    shutdown = ShutdownCoordinator(drain_timeout_sec=settings.shutdown_drain_timeout_sec)
+
     app.state.db = db
     app.state.api_key_repo = api_key_repo
     app.state.api_key_cache = api_key_cache
@@ -51,16 +71,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.redis_mgr = redis_mgr
     app.state.rate_limiter = rate_limiter
     app.state.http_pool = http_pool
+    app.state.circuit_breakers = circuit_breakers
+    app.state.health_checker = health_checker
+    app.state.shutdown = shutdown
     app.state.proxy_service = ProxyService(
         settings=settings,
         http_pool=http_pool,
         batch_writer=batch_writer,
         rate_limiter=rate_limiter,
+        circuit_breakers=circuit_breakers,
+        health_checker=health_checker,
+        shutdown=shutdown,
     )
 
     try:
         yield
     finally:
+        await shutdown.start_drain()
+        await health_checker.stop()
         await batch_writer.stop()
         await http_pool.aclose()
         await redis_mgr.aclose()
@@ -85,6 +113,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
+    app.include_router(health_router)
     app.include_router(v1_proxy_router)
     app.include_router(admin_router)
 
