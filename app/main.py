@@ -6,15 +6,25 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.v1_proxy import router as v1_proxy_router
 from app.config import Settings, get_settings
+from app.proxy.http_client import UpstreamHTTPPool
+from app.proxy.service import ProxyService
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage startup and shutdown lifecycle for gateway resources."""
     settings: Settings = app.state.settings
-    _ = settings
-    yield
+    http_pool = UpstreamHTTPPool(settings)
+    http_pool.start()
+    app.state.http_pool = http_pool
+    app.state.proxy_service = ProxyService(settings=settings, http_pool=http_pool)
+
+    try:
+        yield
+    finally:
+        await http_pool.aclose()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -34,6 +44,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    app.include_router(v1_proxy_router)
 
     return app
 
