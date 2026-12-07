@@ -15,6 +15,8 @@ from app.db.repositories import APIKeyRepository
 from app.db.session import DatabaseManager
 from app.proxy.http_client import UpstreamHTTPPool
 from app.proxy.service import ProxyService
+from app.ratelimit.limiter import TokenBucketLimiter
+from app.ratelimit.redis_client import RedisManager
 
 
 @asynccontextmanager
@@ -33,6 +35,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     batch_writer.start()
 
+    redis_mgr = RedisManager(settings.redis_url)
+    rate_limiter = TokenBucketLimiter(
+        redis_mgr.client,
+        fail_open=settings.rate_limit_fail_open,
+    )
+
     http_pool = UpstreamHTTPPool(settings)
     http_pool.start()
 
@@ -40,11 +48,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.api_key_repo = api_key_repo
     app.state.api_key_cache = api_key_cache
     app.state.batch_writer = batch_writer
+    app.state.redis_mgr = redis_mgr
+    app.state.rate_limiter = rate_limiter
     app.state.http_pool = http_pool
     app.state.proxy_service = ProxyService(
         settings=settings,
         http_pool=http_pool,
         batch_writer=batch_writer,
+        rate_limiter=rate_limiter,
     )
 
     try:
@@ -52,6 +63,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     finally:
         await batch_writer.stop()
         await http_pool.aclose()
+        await redis_mgr.aclose()
         await db.dispose()
 
 

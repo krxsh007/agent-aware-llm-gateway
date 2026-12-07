@@ -62,6 +62,7 @@ async def live_gateway() -> AsyncIterator[tuple[str, str]]:
     await mock_srv.start()
 
     gw_settings = Settings(
+        rate_limit_fail_open=True,
         upstreams=[
             UpstreamConfig(
                 id="mock-1",
@@ -70,7 +71,7 @@ async def live_gateway() -> AsyncIterator[tuple[str, str]]:
                 max_inflight=32,
                 engine_type="mock",
             )
-        ]
+        ],
     )
     gw_app = create_app(gw_settings)
     gw_app.dependency_overrides[require_api_key] = lambda: AuthenticatedKey(

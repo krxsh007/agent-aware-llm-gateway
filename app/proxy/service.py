@@ -17,22 +17,30 @@ from app.config import Settings, UpstreamConfig
 from app.db.batch_writer import AsyncBatchWriter
 from app.proxy.http_client import UpstreamHTTPPool
 from app.proxy.sse import SSEStreamStats, stream_sse_response
+from app.ratelimit.limiter import RateLimiterUnavailableError, TokenBucketLimiter
+from app.ratelimit.token_counter import (
+    compute_actual_tokens,
+    estimate_prompt_tokens,
+    estimate_reservation_tokens,
+)
 from app.schemas.internal import AuthenticatedKey, RequestTelemetry
 from app.schemas.openai import ChatCompletionRequest, UsageInfo, openai_error_payload
 
 
 class ProxyService:
-    """Coordinates upstream selection, forwarding, streaming, and telemetry hooks."""
+    """Coordinates auth context, rate limiting, upstream selection, and streaming."""
 
     def __init__(
         self,
         settings: Settings,
         http_pool: UpstreamHTTPPool,
         batch_writer: AsyncBatchWriter | None = None,
+        rate_limiter: TokenBucketLimiter | None = None,
     ) -> None:
         self._settings = settings
         self._http_pool = http_pool
         self._batch_writer = batch_writer
+        self._rate_limiter = rate_limiter
 
     def select_upstream(self) -> UpstreamConfig:
         """Select the primary configured upstream."""
@@ -79,8 +87,62 @@ class ProxyService:
 
         session_id = request.headers.get("X-Session-ID")
         start_monotonic = time.monotonic()
-        upstream = self.select_upstream()
 
+        prompt_tokens = estimate_prompt_tokens(body)
+        reserved_tokens = estimate_reservation_tokens(prompt_tokens, body, self._settings)
+
+        rl_headers: dict[str, str] = {}
+        reserved_active = False
+        if self._rate_limiter is not None:
+            try:
+                rl_result = await self._rate_limiter.reserve(api_key, reserved_tokens)
+            except RateLimiterUnavailableError:
+                return JSONResponse(
+                    status_code=503,
+                    content=openai_error_payload(
+                        "Rate limiter service temporarily unavailable.",
+                        err_type="service_unavailable",
+                    ),
+                    headers={"X-Request-ID": request_id_str},
+                )
+
+            rl_headers = {
+                "X-RateLimit-Remaining-Tokens": str(rl_result.remaining_tokens),
+                "X-RateLimit-Reset": str(rl_result.reset_epoch),
+            }
+            if not rl_result.allowed:
+                self._emit_telemetry(
+                    request_uuid=request_uuid,
+                    api_key=api_key,
+                    session_id=session_id,
+                    model=body.model,
+                    upstream_id="rate_limiter",
+                    status_code=429,
+                    stream=body.stream,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=0,
+                    engine_cached_tokens=None,
+                    ttft_ms=None,
+                    total_latency_ms=(time.monotonic() - start_monotonic) * 1000.0,
+                    gateway_overhead_ms=(time.monotonic() - start_monotonic) * 1000.0,
+                    disconnect_aborted=False,
+                )
+                return JSONResponse(
+                    status_code=429,
+                    content=openai_error_payload(
+                        f"Rate limit exceeded ({rl_result.reason or 'quota'}).",
+                        err_type="rate_limit_exceeded",
+                        code="rate_limit_exceeded",
+                    ),
+                    headers={
+                        "X-Request-ID": request_id_str,
+                        "Retry-After": str(rl_result.retry_after_sec),
+                        **rl_headers,
+                    },
+                )
+            reserved_active = True
+
+        upstream = self.select_upstream()
         payload = body.model_dump(exclude_none=True)
         if body.stream:
             stream_opts = dict(payload.get("stream_options") or {})
@@ -92,6 +154,7 @@ class ProxyService:
         base_headers = {
             "X-Request-ID": request_id_str,
             "X-Upstream-ID": upstream.id,
+            **rl_headers,
         }
 
         if not body.stream:
@@ -106,6 +169,9 @@ class ProxyService:
                 forward_headers=forward_headers,
                 base_headers=base_headers,
                 start_monotonic=start_monotonic,
+                prompt_tokens=prompt_tokens,
+                reserved_tokens=reserved_tokens,
+                reserved_active=reserved_active,
             )
 
         return await self._handle_streaming(
@@ -120,6 +186,9 @@ class ProxyService:
             forward_headers=forward_headers,
             base_headers=base_headers,
             start_monotonic=start_monotonic,
+            prompt_tokens=prompt_tokens,
+            reserved_tokens=reserved_tokens,
+            reserved_active=reserved_active,
         )
 
     def _build_forward_headers(self, request: Request, request_id: str) -> dict[str, str]:
@@ -138,6 +207,16 @@ class ProxyService:
                 headers[key] = val
         return headers
 
+    async def _reconcile_tokens(
+        self,
+        api_key: AuthenticatedKey,
+        reserved_active: bool,
+        reserved_tokens: int,
+        actual_total_tokens: int,
+    ) -> None:
+        if reserved_active and self._rate_limiter is not None:
+            await self._rate_limiter.reconcile(api_key, reserved_tokens, actual_total_tokens)
+
     async def _handle_non_streaming(
         self,
         *,
@@ -151,6 +230,9 @@ class ProxyService:
         forward_headers: dict[str, str],
         base_headers: dict[str, str],
         start_monotonic: float,
+        prompt_tokens: int,
+        reserved_tokens: int,
+        reserved_active: bool,
     ) -> Response:
         client = self._http_pool.client
         upstream_start = time.monotonic()
@@ -162,6 +244,7 @@ class ProxyService:
             upstream_resp = await client.post(target_url, json=payload, headers=forward_headers)
             status_code = upstream_resp.status_code
         except httpx.HTTPError as exc:
+            await self._reconcile_tokens(api_key, reserved_active, reserved_tokens, 0)
             self._emit_telemetry(
                 request_uuid=request_uuid,
                 api_key=api_key,
@@ -170,7 +253,9 @@ class ProxyService:
                 upstream_id=upstream.id,
                 status_code=502,
                 stream=False,
-                usage=None,
+                prompt_tokens=0,
+                completion_tokens=0,
+                engine_cached_tokens=None,
                 ttft_ms=None,
                 total_latency_ms=(time.monotonic() - start_monotonic) * 1000.0,
                 gateway_overhead_ms=pre_overhead_ms,
@@ -187,6 +272,10 @@ class ProxyService:
         post_start = time.monotonic()
         if status_code < 400:
             usage = extract_usage(upstream_resp.content)
+            actual_prompt, actual_completion = compute_actual_tokens(prompt_tokens, usage, [])
+            await self._reconcile_tokens(
+                api_key, reserved_active, reserved_tokens, actual_prompt + actual_completion
+            )
             response: Response = Response(
                 content=upstream_resp.content,
                 status_code=status_code,
@@ -194,11 +283,18 @@ class ProxyService:
                 headers=base_headers,
             )
         else:
+            actual_prompt, actual_completion = 0, 0
+            await self._reconcile_tokens(api_key, reserved_active, reserved_tokens, 0)
             response = self._normalize_upstream_error(upstream_resp, base_headers)
 
         end_monotonic = time.monotonic()
         total_ms = (end_monotonic - start_monotonic) * 1000.0
         overhead_ms = pre_overhead_ms + (end_monotonic - post_start) * 1000.0
+        engine_cached = (
+            usage.prompt_tokens_details.cached_tokens
+            if usage and usage.prompt_tokens_details
+            else None
+        )
         self._emit_telemetry(
             request_uuid=request_uuid,
             api_key=api_key,
@@ -207,7 +303,9 @@ class ProxyService:
             upstream_id=upstream.id,
             status_code=status_code,
             stream=False,
-            usage=usage,
+            prompt_tokens=actual_prompt,
+            completion_tokens=actual_completion,
+            engine_cached_tokens=engine_cached,
             ttft_ms=total_ms if status_code < 400 else None,
             total_latency_ms=total_ms,
             gateway_overhead_ms=overhead_ms,
@@ -229,6 +327,9 @@ class ProxyService:
         forward_headers: dict[str, str],
         base_headers: dict[str, str],
         start_monotonic: float,
+        prompt_tokens: int,
+        reserved_tokens: int,
+        reserved_active: bool,
     ) -> Response:
         client = self._http_pool.client
         pre_overhead_ms = (time.monotonic() - start_monotonic) * 1000.0
@@ -236,6 +337,7 @@ class ProxyService:
         try:
             upstream_resp = await client.send(req, stream=True)
         except httpx.HTTPError as exc:
+            await self._reconcile_tokens(api_key, reserved_active, reserved_tokens, 0)
             self._emit_telemetry(
                 request_uuid=request_uuid,
                 api_key=api_key,
@@ -244,7 +346,9 @@ class ProxyService:
                 upstream_id=upstream.id,
                 status_code=502,
                 stream=True,
-                usage=None,
+                prompt_tokens=0,
+                completion_tokens=0,
+                engine_cached_tokens=None,
                 ttft_ms=None,
                 total_latency_ms=(time.monotonic() - start_monotonic) * 1000.0,
                 gateway_overhead_ms=pre_overhead_ms,
@@ -261,6 +365,7 @@ class ProxyService:
         if upstream_resp.status_code >= 400:
             try:
                 await upstream_resp.aread()
+                await self._reconcile_tokens(api_key, reserved_active, reserved_tokens, 0)
                 self._emit_telemetry(
                     request_uuid=request_uuid,
                     api_key=api_key,
@@ -269,7 +374,9 @@ class ProxyService:
                     upstream_id=upstream.id,
                     status_code=upstream_resp.status_code,
                     stream=True,
-                    usage=None,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    engine_cached_tokens=None,
                     ttft_ms=None,
                     total_latency_ms=(time.monotonic() - start_monotonic) * 1000.0,
                     gateway_overhead_ms=pre_overhead_ms,
@@ -291,7 +398,18 @@ class ProxyService:
                 ):
                     yield chunk
             finally:
+                actual_prompt, actual_completion = compute_actual_tokens(
+                    prompt_tokens, stats.usage, stats.accumulated_fragments
+                )
+                await self._reconcile_tokens(
+                    api_key, reserved_active, reserved_tokens, actual_prompt + actual_completion
+                )
                 total_ms = (time.monotonic() - start_monotonic) * 1000.0
+                engine_cached = (
+                    stats.usage.prompt_tokens_details.cached_tokens
+                    if stats.usage and stats.usage.prompt_tokens_details
+                    else None
+                )
                 self._emit_telemetry(
                     request_uuid=request_uuid,
                     api_key=api_key,
@@ -300,7 +418,9 @@ class ProxyService:
                     upstream_id=upstream.id,
                     status_code=200 if stats.upstream_error is None else 502,
                     stream=True,
-                    usage=stats.usage,
+                    prompt_tokens=actual_prompt,
+                    completion_tokens=actual_completion,
+                    engine_cached_tokens=engine_cached,
                     ttft_ms=stats.ttft_ms,
                     total_latency_ms=total_ms,
                     gateway_overhead_ms=pre_overhead_ms,
@@ -330,7 +450,9 @@ class ProxyService:
         upstream_id: str,
         status_code: int,
         stream: bool,
-        usage: UsageInfo | None,
+        prompt_tokens: int,
+        completion_tokens: int,
+        engine_cached_tokens: int | None,
         ttft_ms: float | None,
         total_latency_ms: float,
         gateway_overhead_ms: float,
@@ -338,14 +460,9 @@ class ProxyService:
     ) -> None:
         if self._batch_writer is None:
             return
-        prompt_tokens = usage.prompt_tokens if usage else 0
-        completion_tokens = usage.completion_tokens if usage else 0
-        engine_cached = (
-            usage.prompt_tokens_details.cached_tokens
-            if usage and usage.prompt_tokens_details
-            else None
+        cost = self._estimate_cost(
+            model, prompt_tokens, engine_cached_tokens or 0, completion_tokens
         )
-        cost = self._estimate_cost(model, prompt_tokens, engine_cached or 0, completion_tokens)
         self._batch_writer.enqueue(
             RequestTelemetry(
                 request_id=request_uuid,
@@ -358,7 +475,7 @@ class ProxyService:
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 estimated_cached_tokens=0,
-                engine_cached_tokens=engine_cached,
+                engine_cached_tokens=engine_cached_tokens,
                 ttft_ms=ttft_ms,
                 total_latency_ms=total_latency_ms,
                 gateway_overhead_ms=gateway_overhead_ms,
