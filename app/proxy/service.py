@@ -11,6 +11,7 @@ from decimal import Decimal
 from typing import Any
 
 import httpx
+import structlog
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
@@ -19,6 +20,17 @@ from app.cache_analyzer.diff_engine import SessionDiffEngine
 from app.cache_analyzer.router import ConsistentPrefixRouter
 from app.config import Settings, UpstreamConfig
 from app.db.batch_writer import AsyncBatchWriter
+from app.observability.metrics import (
+    gateway_cache_patterns_total,
+    gateway_client_disconnects_total,
+    gateway_inflight_streams,
+    gateway_overhead_seconds,
+    gateway_ratelimit_rejections_total,
+    gateway_requests_total,
+    gateway_tokens_total,
+    gateway_ttft_seconds,
+    gateway_wasted_prefill_tokens_total,
+)
 from app.proxy.http_client import UpstreamHTTPPool
 from app.proxy.sse import SSEStreamStats, stream_sse_response
 from app.ratelimit.limiter import RateLimiterUnavailableError, TokenBucketLimiter
@@ -103,10 +115,13 @@ class ProxyService:
             self._circuit_breakers.record_failure(upstream_id)
 
     def _acquire_inflight(self, upstream_id: str) -> None:
+        structlog.contextvars.bind_contextvars(upstream_id=upstream_id)
+        gateway_inflight_streams.labels(upstream_id=upstream_id).inc()
         if self._prefix_router is not None:
             self._prefix_router.acquire_inflight(upstream_id)
 
     def _release_inflight(self, upstream_id: str) -> None:
+        gateway_inflight_streams.labels(upstream_id=upstream_id).dec()
         if self._prefix_router is not None:
             self._prefix_router.release_inflight(upstream_id)
 
@@ -201,6 +216,9 @@ class ProxyService:
                     "X-RateLimit-Reset": str(rl_result.reset_epoch),
                 }
                 if not rl_result.allowed:
+                    gateway_ratelimit_rejections_total.labels(
+                        reason=rl_result.reason or "tpm"
+                    ).inc()
                     self._emit_telemetry(
                         request_uuid=request_uuid,
                         api_key=api_key,
@@ -776,6 +794,41 @@ class ProxyService:
         disconnect_aborted: bool,
         cache_analysis: CacheAnalysisResult | None,
     ) -> None:
+        stream_lbl = "true" if stream else "false"
+        opt_lbl = "true" if cache_optimized else "false"
+        gateway_requests_total.labels(
+            model=model,
+            upstream_id=upstream_id,
+            status_code=str(status_code),
+            stream=stream_lbl,
+        ).inc()
+        if prompt_tokens > 0:
+            gateway_tokens_total.labels(model=model, type="prompt").inc(prompt_tokens)
+        if completion_tokens > 0:
+            gateway_tokens_total.labels(model=model, type="completion").inc(completion_tokens)
+        est_cached = cache_analysis.estimated_cached_tokens if cache_analysis else 0
+        if est_cached > 0:
+            gateway_tokens_total.labels(model=model, type="estimated_cached").inc(est_cached)
+        if engine_cached_tokens and engine_cached_tokens > 0:
+            gateway_tokens_total.labels(model=model, type="engine_cached").inc(
+                engine_cached_tokens
+            )
+        if ttft_ms is not None:
+            gateway_ttft_seconds.labels(
+                model=model, upstream_id=upstream_id, cache_optimized=opt_lbl
+            ).observe(ttft_ms / 1000.0)
+        gateway_overhead_seconds.labels(stream=stream_lbl).observe(
+            max(0.0, gateway_overhead_ms / 1000.0)
+        )
+        if disconnect_aborted:
+            gateway_client_disconnects_total.labels(upstream_id=upstream_id).inc()
+        if cache_analysis is not None:
+            wasted = cache_analysis.wasted_prefill_tokens
+            for pat in cache_analysis.detected_patterns:
+                gateway_cache_patterns_total.labels(pattern_id=pat.rule_id).inc()
+                if wasted > 0:
+                    gateway_wasted_prefill_tokens_total.labels(pattern_id=pat.rule_id).inc(wasted)
+
         if self._batch_writer is None:
             return
         cost = self._estimate_cost(

@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: gateway
+          POSTGRES_PASSWORD: gateway
+          POSTGRES_DB: llm_gateway
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gateway -d llm_gateway"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://gateway:gateway@localhost:5432/llm_gateway
+      TEST_DATABASE_URL: postgresql+asyncpg://gateway:gateway@localhost:5432/llm_gateway
+      REDIS_URL: redis://localhost:6379/0
+      TEST_REDIS_URL: redis://localhost:6379/0
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv pip install --system -e ".[dev]"
+
+      - name: Lint and type-check
+        run: |
+          ruff check app mock_upstream alembic tests loadtests
+          mypy app mock_upstream
+
+      - name: Run Alembic migrations
+        run: alembic upgrade head
+
+      - name: Run test suite
+        run: pytest tests/unit tests/integration tests/stress -v
+
+      - name: Verify Docker image build
+        run: docker build -f docker/Dockerfile -t agent-aware-llm-gateway:ci .

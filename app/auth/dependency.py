@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 
+import structlog
 from fastapi import HTTPException, Request
 
 from app.auth.hashing import constant_time_equals, hash_api_key
@@ -66,6 +67,7 @@ async def require_api_key(request: Request) -> AuthenticatedKey:
     cache: APIKeyCache = request.app.state.api_key_cache
     cached = cache.get(key_hash)
     if cached is not None:
+        structlog.contextvars.bind_contextvars(api_key_prefix=cached.key_prefix)
         return cached
 
     repo: APIKeyRepository = request.app.state.api_key_repo
@@ -82,6 +84,7 @@ async def require_api_key(request: Request) -> AuthenticatedKey:
         burst_tokens=record.burst_tokens,
     )
     cache.set(key_hash, auth_key)
+    structlog.contextvars.bind_contextvars(api_key_prefix=auth_key.key_prefix)
     return auth_key
 
 

@@ -1,9 +1,11 @@
-"""FastAPI application factory and lifespan hooks."""
+"""FastAPI application factory, structured logging middleware, and lifespan hooks."""
 
-from collections.abc import AsyncIterator
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+import structlog
+from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.admin import router as admin_router
@@ -17,6 +19,8 @@ from app.config import Settings, get_settings
 from app.db.batch_writer import AsyncBatchWriter
 from app.db.repositories import APIKeyRepository, TelemetryRepository
 from app.db.session import DatabaseManager
+from app.observability.logging import configure_logging
+from app.observability.metrics import gateway_log_batch_dropped_total
 from app.proxy.http_client import UpstreamHTTPPool
 from app.proxy.service import ProxyService
 from app.ratelimit.limiter import TokenBucketLimiter
@@ -30,6 +34,7 @@ from app.reliability.shutdown import ShutdownCoordinator
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage startup and shutdown lifecycle for gateway resources."""
     settings: Settings = app.state.settings
+    configure_logging(env=settings.gateway_env, log_level=settings.log_level)
 
     db = DatabaseManager(settings)
     api_key_repo = APIKeyRepository(db.session_factory)
@@ -42,6 +47,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         batch_size=settings.log_batch_size,
         flush_interval_sec=settings.log_flush_interval_sec,
         maxsize=settings.log_queue_maxsize,
+        on_dropped=lambda count: gateway_log_batch_dropped_total.inc(count),
     )
     batch_writer.start()
 
@@ -134,6 +140,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.settings = resolved_settings
+
+    @app.middleware("http")
+    async def request_context_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        structlog.contextvars.clear_contextvars()
+        req_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+        sess_id = request.headers.get("X-Session-ID")
+        structlog.contextvars.bind_contextvars(request_id=req_id, session_id=sess_id)
+        response = await call_next(request)
+        if "X-Request-ID" not in response.headers:
+            response.headers["X-Request-ID"] = req_id
+        return response
 
     app.add_middleware(
         CORSMiddleware,
