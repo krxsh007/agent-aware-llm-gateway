@@ -25,6 +25,9 @@ cp .env.example .env
 # 3. Apply database migrations & run gateway
 alembic upgrade head
 uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+# 4. (Optional) Start the Analytics & Cache Diagnostics Dashboard
+cd dashboard && npm install && npm run dev
 ```
 
 ## API Usage Example
