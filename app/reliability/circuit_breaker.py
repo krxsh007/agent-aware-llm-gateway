@@ -50,6 +50,15 @@ class CircuitBreaker:
             self._half_open_probe_in_flight = False
         return self._state
 
+    def is_available(self) -> bool:
+        """Read-only availability check without consuming a HALF_OPEN probe slot."""
+        current = self.state
+        if current == CircuitState.CLOSED:
+            return True
+        if current == CircuitState.OPEN:
+            return False
+        return not self._half_open_probe_in_flight
+
     def try_acquire(self) -> bool:
         """Return True if a request may be dispatched to this upstream."""
         current = self.state
@@ -123,6 +132,10 @@ class CircuitBreakerRegistry:
 
     def get(self, upstream_id: str) -> CircuitBreaker | None:
         return self._breakers.get(upstream_id)
+
+    def is_available(self, upstream_id: str) -> bool:
+        breaker = self._breakers.get(upstream_id)
+        return breaker.is_available() if breaker is not None else True
 
     def try_acquire(self, upstream_id: str) -> bool:
         breaker = self._breakers.get(upstream_id)

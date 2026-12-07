@@ -1,4 +1,4 @@
-"""End-to-end proxy orchestration with rate limiting, retries, circuit breakers, and drain."""
+"""End-to-end proxy orchestration with cache analysis, canonicalization, and consistent routing."""
 
 from __future__ import annotations
 
@@ -14,6 +14,9 @@ import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from app.cache_analyzer.canonicalizer import compute_vllm_cache_salt
+from app.cache_analyzer.diff_engine import SessionDiffEngine
+from app.cache_analyzer.router import ConsistentPrefixRouter
 from app.config import Settings, UpstreamConfig
 from app.db.batch_writer import AsyncBatchWriter
 from app.proxy.http_client import UpstreamHTTPPool
@@ -32,12 +35,12 @@ from app.reliability.retry import (
     is_retryable_status,
 )
 from app.reliability.shutdown import ShutdownCoordinator
-from app.schemas.internal import AuthenticatedKey, RequestTelemetry
+from app.schemas.internal import AuthenticatedKey, CacheAnalysisResult, RequestTelemetry
 from app.schemas.openai import ChatCompletionRequest, UsageInfo, openai_error_payload
 
 
 class ProxyService:
-    """Coordinates auth context, rate limiting, retries, circuit breaking, and streaming."""
+    """Coordinates cache analysis, rate limiting, routing, retries, and streaming."""
 
     def __init__(
         self,
@@ -48,6 +51,8 @@ class ProxyService:
         circuit_breakers: CircuitBreakerRegistry | None = None,
         health_checker: HealthChecker | None = None,
         shutdown: ShutdownCoordinator | None = None,
+        diff_engine: SessionDiffEngine | None = None,
+        prefix_router: ConsistentPrefixRouter | None = None,
     ) -> None:
         self._settings = settings
         self._http_pool = http_pool
@@ -56,15 +61,23 @@ class ProxyService:
         self._circuit_breakers = circuit_breakers
         self._health_checker = health_checker
         self._shutdown = shutdown
+        self._diff_engine = diff_engine
+        self._prefix_router = prefix_router
 
-    def select_upstream(self, excluded_ids: set[str] | None = None) -> UpstreamConfig | None:
-        """Select an eligible healthy upstream respecting circuit breakers."""
+    def select_upstream(
+        self,
+        routing_key: str = "",
+        excluded_ids: set[str] | None = None,
+    ) -> UpstreamConfig | None:
+        """Select an eligible healthy upstream via consistent prefix ring or fallback."""
         excluded = excluded_ids or set()
+        if self._prefix_router is not None:
+            return self._prefix_router.select_upstream(routing_key, excluded_ids=excluded)
+
         candidates = [u for u in self._settings.upstreams if u.id not in excluded]
         if not candidates:
             return None
 
-        # Prefer upstreams that pass both health checker and circuit breaker
         if self._health_checker is not None:
             for u in candidates:
                 if self._health_checker.is_healthy(u.id) and self._try_acquire_cb(u.id):
@@ -88,6 +101,14 @@ class ProxyService:
     def _record_cb_failure(self, upstream_id: str) -> None:
         if self._circuit_breakers is not None:
             self._circuit_breakers.record_failure(upstream_id)
+
+    def _acquire_inflight(self, upstream_id: str) -> None:
+        if self._prefix_router is not None:
+            self._prefix_router.acquire_inflight(upstream_id)
+
+    def _release_inflight(self, upstream_id: str) -> None:
+        if self._prefix_router is not None:
+            self._prefix_router.release_inflight(upstream_id)
 
     async def list_models(self) -> JSONResponse:
         """Aggregate /v1/models across configured upstreams."""
@@ -118,7 +139,7 @@ class ProxyService:
         body: ChatCompletionRequest,
         api_key: AuthenticatedKey,
     ) -> Response:
-        """Proxy POST /v1/chat/completions with retries, circuit breaking, and drain tracking."""
+        """Proxy POST /v1/chat/completions with cache diagnostics, rate limits, and routing."""
         request_id_str = request.headers.get("X-Request-ID") or str(uuid.uuid4())
         try:
             request_uuid = uuid.UUID(request_id_str)
@@ -139,10 +160,26 @@ class ProxyService:
         slot_transferred_to_stream = False
         try:
             session_id = request.headers.get("X-Session-ID")
+            optimize = request.headers.get("X-Cache-Optimize", "false").lower() == "true"
             start_monotonic = time.monotonic()
 
-            prompt_tokens = estimate_prompt_tokens(body)
-            reserved_tokens = estimate_reservation_tokens(prompt_tokens, body, self._settings)
+            cache_analysis: CacheAnalysisResult | None = None
+            effective_body = body
+            if self._diff_engine is not None:
+                effective_body, cache_analysis = await self._diff_engine.analyze_and_transform(
+                    request=body,
+                    api_key_id=api_key.id,
+                    session_id=session_id,
+                    optimize=optimize,
+                )
+                prompt_tokens = max(1, cache_analysis.prompt_tokens)
+            else:
+                prompt_tokens = estimate_prompt_tokens(effective_body)
+
+            cache_headers = self._build_cache_headers(cache_analysis, optimize)
+            reserved_tokens = estimate_reservation_tokens(
+                prompt_tokens, effective_body, self._settings
+            )
 
             rl_headers: dict[str, str] = {}
             reserved_active = False
@@ -156,7 +193,7 @@ class ProxyService:
                             "Rate limiter service temporarily unavailable.",
                             err_type="service_unavailable",
                         ),
-                        headers={"X-Request-ID": request_id_str},
+                        headers={"X-Request-ID": request_id_str, **cache_headers},
                     )
 
                 rl_headers = {
@@ -168,17 +205,19 @@ class ProxyService:
                         request_uuid=request_uuid,
                         api_key=api_key,
                         session_id=session_id,
-                        model=body.model,
+                        model=effective_body.model,
                         upstream_id="rate_limiter",
                         status_code=429,
-                        stream=body.stream,
+                        stream=effective_body.stream,
                         prompt_tokens=prompt_tokens,
                         completion_tokens=0,
                         engine_cached_tokens=None,
                         ttft_ms=None,
                         total_latency_ms=(time.monotonic() - start_monotonic) * 1000.0,
                         gateway_overhead_ms=(time.monotonic() - start_monotonic) * 1000.0,
+                        cache_optimized=optimize,
                         disconnect_aborted=False,
+                        cache_analysis=cache_analysis,
                     )
                     return JSONResponse(
                         status_code=429,
@@ -191,32 +230,38 @@ class ProxyService:
                             "X-Request-ID": request_id_str,
                             "Retry-After": str(rl_result.retry_after_sec),
                             **rl_headers,
+                            **cache_headers,
                         },
                     )
                 reserved_active = True
 
-            payload = body.model_dump(exclude_none=True)
-            if body.stream:
+            payload = effective_body.model_dump(exclude_none=True)
+            if effective_body.stream:
                 stream_opts = dict(payload.get("stream_options") or {})
                 stream_opts.setdefault("include_usage", True)
                 payload["stream_options"] = stream_opts
 
             forward_headers = self._build_forward_headers(request, request_id_str)
+            routing_key = cache_analysis.routing_key if cache_analysis else (session_id or "")
+            merged_extra_headers = {**rl_headers, **cache_headers}
 
-            if not body.stream:
+            if not effective_body.stream:
                 return await self._handle_non_streaming(
                     request_uuid=request_uuid,
                     api_key=api_key,
                     session_id=session_id,
-                    model=body.model,
+                    model=effective_body.model,
                     payload=payload,
                     forward_headers=forward_headers,
                     request_id_str=request_id_str,
-                    rl_headers=rl_headers,
+                    extra_headers=merged_extra_headers,
+                    routing_key=routing_key,
                     start_monotonic=start_monotonic,
                     prompt_tokens=prompt_tokens,
                     reserved_tokens=reserved_tokens,
                     reserved_active=reserved_active,
+                    optimize=optimize,
+                    cache_analysis=cache_analysis,
                 )
 
             response = await self._handle_streaming(
@@ -224,15 +269,18 @@ class ProxyService:
                 request_uuid=request_uuid,
                 api_key=api_key,
                 session_id=session_id,
-                model=body.model,
+                model=effective_body.model,
                 payload=payload,
                 forward_headers=forward_headers,
                 request_id_str=request_id_str,
-                rl_headers=rl_headers,
+                extra_headers=merged_extra_headers,
+                routing_key=routing_key,
                 start_monotonic=start_monotonic,
                 prompt_tokens=prompt_tokens,
                 reserved_tokens=reserved_tokens,
                 reserved_active=reserved_active,
+                optimize=optimize,
+                cache_analysis=cache_analysis,
             )
             if isinstance(response, StreamingResponse):
                 slot_transferred_to_stream = True
@@ -240,6 +288,25 @@ class ProxyService:
         finally:
             if self._shutdown is not None and not slot_transferred_to_stream:
                 self._shutdown.release()
+
+    def _build_cache_headers(
+        self,
+        analysis: CacheAnalysisResult | None,
+        optimize: bool,
+    ) -> dict[str, str]:
+        headers: dict[str, str] = {
+            "X-Cache-Optimized": "true" if optimize else "false",
+        }
+        if analysis is None:
+            return headers
+        headers["X-Cache-Status"] = analysis.cache_status
+        if analysis.divergence_token_offset is not None:
+            headers["X-Cache-Divergence-Token"] = str(analysis.divergence_token_offset)
+        if analysis.detected_patterns:
+            headers["X-Cache-Patterns-Detected"] = ",".join(
+                p.rule_id for p in analysis.detected_patterns
+            )
+        return headers
 
     def _build_forward_headers(self, request: Request, request_id: str) -> dict[str, str]:
         headers: dict[str, str] = {
@@ -256,6 +323,20 @@ class ProxyService:
             if val is not None:
                 headers[key] = val
         return headers
+
+    def _prepare_upstream_payload(
+        self,
+        payload: dict[str, Any],
+        upstream: UpstreamConfig,
+        api_key: AuthenticatedKey,
+    ) -> dict[str, Any]:
+        if (
+            upstream.engine_type == "vllm"
+            and self._settings.vllm_tenant_isolation
+            and "cache_salt" not in payload
+        ):
+            return {**payload, "cache_salt": compute_vllm_cache_salt(str(api_key.id))}
+        return payload
 
     async def _reconcile_tokens(
         self,
@@ -277,11 +358,14 @@ class ProxyService:
         payload: dict[str, Any],
         forward_headers: dict[str, str],
         request_id_str: str,
-        rl_headers: dict[str, str],
+        extra_headers: dict[str, str],
+        routing_key: str,
         start_monotonic: float,
         prompt_tokens: int,
         reserved_tokens: int,
         reserved_active: bool,
+        optimize: bool,
+        cache_analysis: CacheAnalysisResult | None,
     ) -> Response:
         client = self._http_pool.client
         max_attempts = 1 + self._settings.retry_max_attempts
@@ -290,7 +374,7 @@ class ProxyService:
         last_upstream_id = "none"
 
         for attempt in range(max_attempts):
-            upstream = self.select_upstream(excluded_ids=tried_upstreams)
+            upstream = self.select_upstream(routing_key=routing_key, excluded_ids=tried_upstreams)
             if upstream is None:
                 break
             tried_upstreams.add(upstream.id)
@@ -299,13 +383,15 @@ class ProxyService:
             base_headers = {
                 "X-Request-ID": request_id_str,
                 "X-Upstream-ID": upstream.id,
-                **rl_headers,
+                **extra_headers,
             }
+            upstream_payload = self._prepare_upstream_payload(payload, upstream, api_key)
 
+            self._acquire_inflight(upstream.id)
             try:
                 pre_overhead_ms = (time.monotonic() - start_monotonic) * 1000.0
                 upstream_resp = await client.post(
-                    target_url, json=payload, headers=forward_headers
+                    target_url, json=upstream_payload, headers=forward_headers
                 )
             except RETRYABLE_EXCEPTIONS as exc:
                 self._record_cb_failure(upstream.id)
@@ -336,6 +422,8 @@ class ProxyService:
                     headers=base_headers,
                 )
                 break
+            finally:
+                self._release_inflight(upstream.id)
 
             if is_retryable_status(upstream_resp.status_code):
                 self._record_cb_failure(upstream.id)
@@ -398,7 +486,9 @@ class ProxyService:
                 ttft_ms=total_ms if status_code < 400 else None,
                 total_latency_ms=total_ms,
                 gateway_overhead_ms=overhead_ms,
+                cache_optimized=optimize,
                 disconnect_aborted=False,
+                cache_analysis=cache_analysis,
             )
             return response
 
@@ -410,7 +500,7 @@ class ProxyService:
                 content=openai_error_payload(
                     "No healthy upstream available.", "service_unavailable"
                 ),
-                headers={"X-Request-ID": request_id_str, **rl_headers},
+                headers={"X-Request-ID": request_id_str, **extra_headers},
             )
         self._emit_telemetry(
             request_uuid=request_uuid,
@@ -426,7 +516,9 @@ class ProxyService:
             ttft_ms=None,
             total_latency_ms=total_ms,
             gateway_overhead_ms=total_ms,
+            cache_optimized=optimize,
             disconnect_aborted=False,
+            cache_analysis=cache_analysis,
         )
         return last_error_response
 
@@ -441,11 +533,14 @@ class ProxyService:
         payload: dict[str, Any],
         forward_headers: dict[str, str],
         request_id_str: str,
-        rl_headers: dict[str, str],
+        extra_headers: dict[str, str],
+        routing_key: str,
         start_monotonic: float,
         prompt_tokens: int,
         reserved_tokens: int,
         reserved_active: bool,
+        optimize: bool,
+        cache_analysis: CacheAnalysisResult | None,
     ) -> Response:
         client = self._http_pool.client
         max_attempts = 1 + self._settings.retry_max_attempts
@@ -454,7 +549,7 @@ class ProxyService:
         last_upstream_id = "none"
 
         for attempt in range(max_attempts):
-            upstream = self.select_upstream(excluded_ids=tried_upstreams)
+            upstream = self.select_upstream(routing_key=routing_key, excluded_ids=tried_upstreams)
             if upstream is None:
                 break
             tried_upstreams.add(upstream.id)
@@ -463,14 +558,19 @@ class ProxyService:
             base_headers = {
                 "X-Request-ID": request_id_str,
                 "X-Upstream-ID": upstream.id,
-                **rl_headers,
+                **extra_headers,
             }
+            upstream_payload = self._prepare_upstream_payload(payload, upstream, api_key)
             pre_overhead_ms = (time.monotonic() - start_monotonic) * 1000.0
-            req = client.build_request("POST", target_url, json=payload, headers=forward_headers)
+            req = client.build_request(
+                "POST", target_url, json=upstream_payload, headers=forward_headers
+            )
 
+            self._acquire_inflight(upstream.id)
             try:
                 upstream_resp = await client.send(req, stream=True)
             except RETRYABLE_EXCEPTIONS as exc:
+                self._release_inflight(upstream.id)
                 self._record_cb_failure(upstream.id)
                 last_error_response = JSONResponse(
                     status_code=502,
@@ -490,6 +590,7 @@ class ProxyService:
                     continue
                 break
             except httpx.HTTPError as exc:
+                self._release_inflight(upstream.id)
                 self._record_cb_failure(upstream.id)
                 last_error_response = JSONResponse(
                     status_code=502,
@@ -509,6 +610,7 @@ class ProxyService:
                     )
                 finally:
                     await upstream_resp.aclose()
+                    self._release_inflight(upstream.id)
                 if attempt + 1 < max_attempts:
                     delay = compute_backoff_delay(
                         attempt,
@@ -542,11 +644,14 @@ class ProxyService:
                         ttft_ms=None,
                         total_latency_ms=(time.monotonic() - start_monotonic) * 1000.0,
                         gateway_overhead_ms=pre_overhead_ms,
+                        cache_optimized=optimize,
                         disconnect_aborted=False,
+                        cache_analysis=cache_analysis,
                     )
                     return self._normalize_upstream_error(upstream_resp, base_headers)
                 finally:
                     await upstream_resp.aclose()
+                    self._release_inflight(upstream.id)
 
             stats = SSEStreamStats()
             selected_upstream_id = upstream.id
@@ -566,6 +671,7 @@ class ProxyService:
                     ):
                         yield chunk
                 finally:
+                    self._release_inflight(uid)
                     if stream_stats.upstream_error is not None:
                         self._record_cb_failure(uid)
                     else:
@@ -600,7 +706,9 @@ class ProxyService:
                         ttft_ms=stream_stats.ttft_ms,
                         total_latency_ms=total_ms,
                         gateway_overhead_ms=overhead,
+                        cache_optimized=optimize,
                         disconnect_aborted=stream_stats.disconnect_aborted,
+                        cache_analysis=cache_analysis,
                     )
                     if self._shutdown is not None:
                         self._shutdown.release()
@@ -626,7 +734,7 @@ class ProxyService:
                 content=openai_error_payload(
                     "No healthy upstream available.", "service_unavailable"
                 ),
-                headers={"X-Request-ID": request_id_str, **rl_headers},
+                headers={"X-Request-ID": request_id_str, **extra_headers},
             )
         self._emit_telemetry(
             request_uuid=request_uuid,
@@ -642,7 +750,9 @@ class ProxyService:
             ttft_ms=None,
             total_latency_ms=total_ms,
             gateway_overhead_ms=total_ms,
+            cache_optimized=optimize,
             disconnect_aborted=False,
+            cache_analysis=cache_analysis,
         )
         return last_error_response
 
@@ -662,7 +772,9 @@ class ProxyService:
         ttft_ms: float | None,
         total_latency_ms: float,
         gateway_overhead_ms: float,
+        cache_optimized: bool,
         disconnect_aborted: bool,
+        cache_analysis: CacheAnalysisResult | None,
     ) -> None:
         if self._batch_writer is None:
             return
@@ -680,14 +792,31 @@ class ProxyService:
                 stream=stream,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
-                estimated_cached_tokens=0,
+                estimated_cached_tokens=(
+                    cache_analysis.estimated_cached_tokens if cache_analysis else 0
+                ),
                 engine_cached_tokens=engine_cached_tokens,
                 ttft_ms=ttft_ms,
                 total_latency_ms=total_latency_ms,
                 gateway_overhead_ms=gateway_overhead_ms,
-                cache_optimized=False,
+                cache_optimized=cache_optimized,
                 disconnect_aborted=disconnect_aborted,
                 estimated_cost_usd=cost,
+                turn_index=cache_analysis.turn_index if cache_analysis else 0,
+                prefix_hash_256=cache_analysis.prefix_hash_256 if cache_analysis else None,
+                prefix_hash_512=cache_analysis.prefix_hash_512 if cache_analysis else None,
+                divergence_token_offset=(
+                    cache_analysis.divergence_token_offset if cache_analysis else None
+                ),
+                wasted_prefill_tokens=(
+                    cache_analysis.wasted_prefill_tokens if cache_analysis else 0
+                ),
+                detected_patterns=(
+                    cache_analysis.detected_patterns if cache_analysis else []
+                ),
+                canonicalization_applied=(
+                    cache_analysis.canonicalization.transforms if cache_analysis else []
+                ),
             )
         )
 

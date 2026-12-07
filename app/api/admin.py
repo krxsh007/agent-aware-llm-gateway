@@ -1,15 +1,24 @@
-"""Admin API endpoints for API key management (protected by X-Admin-Key)."""
+"""Admin API endpoints for key CRUD, usage summaries, and cache diagnostic reports."""
 
 from __future__ import annotations
 
+from datetime import datetime
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.auth.dependency import APIKeyCache, require_admin_key
 from app.auth.hashing import generate_api_key
-from app.db.repositories import APIKeyRepository
-from app.schemas.admin import APIKeyCreateRequest, APIKeyCreateResponse, APIKeySummary
+from app.db.repositories import APIKeyRepository, TelemetryRepository
+from app.schemas.admin import (
+    APIKeyCreateRequest,
+    APIKeyCreateResponse,
+    APIKeySummary,
+    CacheReportsResponse,
+    SessionTrajectoryResponse,
+    UsageSummaryResponse,
+)
 from app.schemas.openai import openai_error_payload
 
 router = APIRouter(
@@ -19,8 +28,12 @@ router = APIRouter(
 )
 
 
-def _get_repo(request: Request) -> APIKeyRepository:
+def _get_key_repo(request: Request) -> APIKeyRepository:
     return request.app.state.api_key_repo  # type: ignore[no-any-return]
+
+
+def _get_telemetry_repo(request: Request) -> TelemetryRepository:
+    return request.app.state.telemetry_repo  # type: ignore[no-any-return]
 
 
 @router.post("/keys", response_model=APIKeyCreateResponse, status_code=201)
@@ -30,7 +43,7 @@ async def create_api_key(
 ) -> APIKeyCreateResponse:
     """Create a new API key and return its plaintext secret once."""
     plaintext, key_prefix, key_hash = generate_api_key()
-    repo = _get_repo(request)
+    repo = _get_key_repo(request)
     created = await repo.create_key(
         name=payload.name,
         key_prefix=key_prefix,
@@ -55,7 +68,7 @@ async def create_api_key(
 @router.get("/keys", response_model=list[APIKeySummary])
 async def list_api_keys(request: Request) -> list[APIKeySummary]:
     """List API keys without revealing secrets or hashes."""
-    repo = _get_repo(request)
+    repo = _get_key_repo(request)
     keys = await repo.list_keys()
     return [
         APIKeySummary(
@@ -76,7 +89,7 @@ async def list_api_keys(request: Request) -> list[APIKeySummary]:
 @router.delete("/keys/{key_id}", response_model=APIKeySummary)
 async def revoke_api_key(request: Request, key_id: UUID) -> APIKeySummary:
     """Soft-revoke an API key and evict it from the auth cache immediately."""
-    repo = _get_repo(request)
+    repo = _get_key_repo(request)
     revoked = await repo.revoke_key(key_id)
     if revoked is None:
         raise HTTPException(
@@ -96,3 +109,44 @@ async def revoke_api_key(request: Request, key_id: UUID) -> APIKeySummary:
         created_at=revoked.created_at,
         revoked_at=revoked.revoked_at,
     )
+
+
+@router.get("/usage", response_model=UsageSummaryResponse)
+async def get_usage_summary(
+    request: Request,
+    key_id: UUID | None = None,
+    from_dt: Annotated[datetime | None, Query(alias="from")] = None,
+    to_dt: Annotated[datetime | None, Query(alias="to")] = None,
+) -> UsageSummaryResponse:
+    """Return aggregated usage, cache hit rates, estimated savings, and TTFT percentiles."""
+    repo = _get_telemetry_repo(request)
+    return await repo.get_usage_summary(key_id=key_id, from_dt=from_dt, to_dt=to_dt)
+
+
+@router.get("/cache-reports", response_model=CacheReportsResponse)
+async def get_cache_reports(
+    request: Request,
+    key_id: UUID | None = None,
+    session_id: str | None = None,
+    from_dt: Annotated[datetime | None, Query(alias="from")] = None,
+    to_dt: Annotated[datetime | None, Query(alias="to")] = None,
+) -> CacheReportsResponse:
+    """Return cache-busting pattern breakdown and raw vs. optimized comparison."""
+    repo = _get_telemetry_repo(request)
+    return await repo.get_cache_reports(
+        key_id=key_id,
+        session_id=session_id,
+        from_dt=from_dt,
+        to_dt=to_dt,
+    )
+
+
+@router.get("/cache-reports/sessions/{session_id}", response_model=SessionTrajectoryResponse)
+async def get_session_trajectory(
+    request: Request,
+    session_id: str,
+    key_id: UUID | None = None,
+) -> SessionTrajectoryResponse:
+    """Return turn-by-turn prefix divergence timeline for a single session."""
+    repo = _get_telemetry_repo(request)
+    return await repo.get_session_trajectory(session_id, key_id=key_id)

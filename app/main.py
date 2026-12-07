@@ -10,9 +10,12 @@ from app.api.admin import router as admin_router
 from app.api.health import router as health_router
 from app.api.v1_proxy import router as v1_proxy_router
 from app.auth.dependency import APIKeyCache
+from app.cache_analyzer.diff_engine import SessionDiffEngine
+from app.cache_analyzer.router import ConsistentPrefixRouter
+from app.cache_analyzer.tokenizer import TokenizerAdapter
 from app.config import Settings, get_settings
 from app.db.batch_writer import AsyncBatchWriter
-from app.db.repositories import APIKeyRepository
+from app.db.repositories import APIKeyRepository, TelemetryRepository
 from app.db.session import DatabaseManager
 from app.proxy.http_client import UpstreamHTTPPool
 from app.proxy.service import ProxyService
@@ -30,6 +33,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     db = DatabaseManager(settings)
     api_key_repo = APIKeyRepository(db.session_factory)
+    telemetry_repo = TelemetryRepository(
+        db.session_factory, default_pricing=settings.get_pricing("default")
+    )
     api_key_cache = APIKeyCache(ttl_sec=settings.auth_cache_ttl_sec)
     batch_writer = AsyncBatchWriter(
         db.session_factory,
@@ -64,8 +70,27 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     shutdown = ShutdownCoordinator(drain_timeout_sec=settings.shutdown_drain_timeout_sec)
 
+    tokenizer = TokenizerAdapter(
+        model_tokenizers=settings.model_tokenizers,
+        block_size=settings.cache_block_size,
+    )
+    diff_engine = SessionDiffEngine(
+        tokenizer=tokenizer,
+        redis_client=redis_mgr.client,
+        block_size=settings.cache_block_size,
+        session_ttl_sec=settings.cache_session_ttl_sec,
+        max_stored_tokens=settings.cache_max_stored_tokens,
+    )
+    prefix_router = ConsistentPrefixRouter(
+        settings.upstreams,
+        vnodes_per_weight=settings.router_vnodes,
+        load_factor=settings.router_load_factor,
+        circuit_breakers=circuit_breakers,
+    )
+
     app.state.db = db
     app.state.api_key_repo = api_key_repo
+    app.state.telemetry_repo = telemetry_repo
     app.state.api_key_cache = api_key_cache
     app.state.batch_writer = batch_writer
     app.state.redis_mgr = redis_mgr
@@ -74,6 +99,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.circuit_breakers = circuit_breakers
     app.state.health_checker = health_checker
     app.state.shutdown = shutdown
+    app.state.tokenizer = tokenizer
+    app.state.diff_engine = diff_engine
+    app.state.prefix_router = prefix_router
     app.state.proxy_service = ProxyService(
         settings=settings,
         http_pool=http_pool,
@@ -82,6 +110,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         circuit_breakers=circuit_breakers,
         health_checker=health_checker,
         shutdown=shutdown,
+        diff_engine=diff_engine,
+        prefix_router=prefix_router,
     )
 
     try:
